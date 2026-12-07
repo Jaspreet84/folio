@@ -75,10 +75,16 @@ diagram, the bottom one carries notes such as "drawn top-down to fit".
 - A flowchart that is too wide for the screen is redrawn more compactly,
   then with narrower labels, then top-down. If nothing fits, folio shows an
   outline instead: one line per edge (`Receive order ─▸ In stock?`), which
-  always fits and keeps every fact.
+  always fits and keeps every fact. Its bottom rule says how many more
+  columns the drawing needs, for example "12 columns too wide".
+- folio's text is at most 100 columns wide, even in a wider window, and
+  diagrams get the same width. If a diagram needs more, start folio with a
+  larger `--width`. When the window has room, press Tab to focus the
+  diagram, and the footer names the width to use ("needs --width 112").
 - Every drawing is checked before it is shown: lines that seem to join nodes
   no edge joins, overlapping lines, or text over a line send the diagram to
-  the outline instead of showing something misleading.
+  the outline instead of showing something misleading ("no drawing passed
+  the checks").
 - Flowcharts with subgraphs show an outline that lists each group, until
   frames are drawn.
 - Sequence diagrams show a numbered transcript for now.

@@ -43,6 +43,13 @@ flowchart TD
     running --> running
 ```
 
+A fan-out that is too wide for narrow screens, where the outline says by how much:
+
+```mermaid
+flowchart TD
+    A[Start] --> B[Alpha service] & C[Beta service] & D[Gamma service] & E[Delta service] & F[Epsilon service] & G[Zeta service]
+```
+
 Labels in other scripts:
 
 ```{mermaid}

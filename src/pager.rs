@@ -162,6 +162,8 @@ pub struct Pager {
     /// stdin). `dg.as_source` holds the current document's.
     other_toggles: HashMap<Option<PathBuf>, HashSet<(u64, u32)>>,
     max_width: usize,
+    /// The text width the window allows, before the `max_width` cap.
+    window_w: usize,
     raw: bool,
     view: Rendered,
     /// OSC 8 targets for `view.links`.
@@ -229,6 +231,8 @@ struct Geometry {
     body: Rect,
     content_x: u16,
     content_w: u16,
+    /// What `content_w` would be without the `max_width` cap.
+    window_w: u16,
     toc: Option<Rect>,
     toc_overlay: bool,
 }
@@ -314,6 +318,7 @@ impl Pager {
             dg,
             other_toggles: HashMap::new(),
             max_width: options.max_width.max(10),
+            window_w: 0,
             raw: false,
             view: Rendered::default(),
             link_urls: Vec::new(),
@@ -365,6 +370,7 @@ impl Pager {
             } else {
                 let geo = self.geometry(area);
                 self.body_h = usize::from(geo.body.height).max(1);
+                self.window_w = usize::from(geo.window_w);
                 if geo.toc_overlay && self.toc.open && !self.toc.focused {
                     self.toc = Toc::default();
                     continue;
@@ -411,9 +417,20 @@ impl Pager {
             (None, false, body)
         };
         let avail = usize::from(text.width);
-        let content = if avail > 12 { (avail - 2).min(self.max_width) } else { avail.max(1) };
+        let window = if avail > 12 { avail - 2 } else { avail.max(1) };
+        let content = if avail > 12 { window.min(self.max_width) } else { window };
         let content_x = text.x + ((avail.saturating_sub(content)) / 2) as u16;
-        Geometry { area, header, footer, body, content_x, content_w: content as u16, toc, toc_overlay }
+        Geometry {
+            area,
+            header,
+            footer,
+            body,
+            content_x,
+            content_w: content as u16,
+            window_w: window as u16,
+            toc,
+            toc_overlay,
+        }
     }
 
     /// Lay out again at `width`, keeping the reader's place and focus (or
@@ -1513,15 +1530,49 @@ impl Pager {
     fn draw_target_info(&self, buf: &mut Buffer, rect: Rect, room: usize, i: usize) {
         let t = &self.theme;
         let key = t.bar.add_modifier(Modifier::BOLD);
-        let (label, actions) = self.target_info(i);
-        let actions_w: usize = actions.iter().map(|(k, l)| width(k) + width(l) + 4).sum();
-        let label = truncate(&label, room.saturating_sub(actions_w + 3).max(10));
+        let (full, all) = self.target_info(i);
+        let short = self.short_label(i);
+        let hint = self.width_hint(i).is_some();
+        let keys_w = |a: &[(&str, &str)]| -> usize { a.iter().map(|(k, l)| width(k) + width(l) + 4).sum() };
+        // The first that fits whole: the full label beside every key, then
+        // the short one. A width to run folio with is no use cut short, so
+        // for one, keys make way too: the full label keeps at least one.
+        let mut options: Vec<(&str, &[(&str, &str)])> = Vec::new();
+        for label in std::iter::once(full.as_str()).chain(short.as_deref()) {
+            let least = if !hint { all.len() } else if label == full { 1 } else { 0 };
+            options.extend((least..=all.len()).rev().map(|n| (label, &all[..n])));
+        }
+        let fits = |(label, keys): &(&str, &[(&str, &str)])| width(label) + keys_w(keys) + 3 <= room;
+        let (label, actions) = options.iter().find(|o| fits(o)).or(options.last()).copied().unwrap_or((full.as_str(), all));
+        let label = truncate(label, room.saturating_sub(keys_w(actions) + 3).max(10));
         let mut spans = vec![Span::raw(" "), Span::styled(label, t.bar_accent), Span::raw("   ")];
         for (k, l) in actions {
             spans.push(Span::styled(*k, key));
             spans.push(Span::styled(format!(" {l}   "), t.bar));
         }
         buf.set_line(rect.x, rect.y, &Line::from(spans), room as u16);
+    }
+
+    /// The `--width` that draws the outline at target `i`, when the window
+    /// has room for it and only the reading width is in the way.
+    fn width_hint(&self, i: usize) -> Option<usize> {
+        let TargetKind::Diagram(id) = self.view.targets[i].kind else { return None };
+        let d = &self.view.diagrams[id as usize];
+        let need = d.draws_at.filter(|_| d.shown == Shown::Outline)?;
+        (need > self.max_width && need <= self.window_w).then_some(need)
+    }
+
+    /// The footer's label for target `i` when the full one doesn't fit whole
+    /// beside the keys: the width hint alone, or an outline without its note
+    /// (the bottom rule has the note, uncut).
+    fn short_label(&self, i: usize) -> Option<String> {
+        if let Some(need) = self.width_hint(i) {
+            return Some(format!("needs --width {need}"));
+        }
+        let TargetKind::Diagram(id) = self.view.targets[i].kind else { return None };
+        let d = &self.view.diagrams[id as usize];
+        let kind = d.kind.map_or(String::new(), |k| format!(" {k}"));
+        (d.shown == Shown::Outline && d.detail.is_some()).then(|| format!("Mermaid{kind} · {}", d.outline_name()))
     }
 
     /// What the footer says about target `i`, and the keys it offers.
@@ -1543,7 +1594,12 @@ impl Pager {
                 let outline = d.outline_name();
                 let label = match (d.shown, d.detail.as_deref()) {
                     (Shown::Source, Some(why)) if !switched => format!("Mermaid{kind} · not drawn: {why}"),
-                    (Shown::Outline, Some(note)) => format!("Mermaid{kind} · {outline} · {note}"),
+                    // A width that draws it takes the note's place (the
+                    // bottom rule has the note), to keep the label short.
+                    (Shown::Outline, Some(note)) => match self.width_hint(i) {
+                        Some(need) => format!("Mermaid{kind} · {outline} · needs --width {need}"),
+                        None => format!("Mermaid{kind} · {outline} · {note}"),
+                    },
                     (Shown::Outline, None) => format!("Mermaid{kind} · {outline}"),
                     (_, Some(note)) if !switched => format!("Mermaid{kind} · {note}"),
                     _ => format!("Mermaid{kind}"),
@@ -1771,6 +1827,105 @@ mod tests {
         let (label, actions) = p.target_info(0);
         assert!(label.starts_with("Mermaid flowchart · outline"), "{label}");
         assert!(actions.contains(&("c", "copy outline")));
+    }
+
+    /// A fenced flowchart too wide for 40 columns, each line behind `prefix`.
+    fn wide_diagram(prefix: &str) -> String {
+        let lines = [
+            "```mermaid",
+            "flowchart TD",
+            "A[Start] --> B[Alpha service] & C[Beta service] & D[Gamma service] & E[Delta service] \
+             & F[Epsilon service] & G[Zeta service]",
+            "```",
+        ];
+        lines.iter().map(|l| format!("{prefix}{l}\n")).collect()
+    }
+
+    /// The footer's text at `width` columns.
+    fn footer_text(p: &Pager, width: u16) -> String {
+        let rect = Rect::new(0, 0, width, 1);
+        let mut buf = Buffer::empty(rect);
+        p.draw_footer(&mut buf, rect);
+        buf.content.iter().map(|c| c.symbol()).collect::<String>().trim_end().to_string()
+    }
+
+    #[test]
+    fn footer_says_how_to_draw_an_outline_that_is_too_wide() {
+        let mut p = pager(&wide_diagram(""));
+        p.window_w = 40;
+        p.rebuild(40);
+        p.next_target(true);
+        let need = p.view.diagrams[0].draws_at.expect("too wide");
+        let (label, _) = p.target_info(0);
+        assert_eq!(label, format!("Mermaid flowchart · outline · {} columns too wide", need - 40));
+
+        // A window with room and only the reading width in the way: the
+        // footer names the width instead. Even in the narrowest such
+        // window, keys make way so the whole width shows.
+        p.max_width = 40;
+        p.window_w = need;
+        let (label, _) = p.target_info(0);
+        assert_eq!(label, format!("Mermaid flowchart · outline · needs --width {need}"));
+        let footer = footer_text(&p, need as u16 + 2);
+        assert_eq!(footer, format!(" Mermaid flowchart · outline · needs --width {need}   s source"));
+        // With room to spare, every key is shown.
+        let footer = footer_text(&p, 200);
+        assert!(footer.ends_with("c copy outline"), "{footer}");
+
+        // The window is too narrow too: widening it comes first.
+        p.window_w = need - 1;
+        assert!(!p.target_info(0).0.contains("--width"));
+        // The note shows whole or not at all, beside every key.
+        p.max_width = 100;
+        let footer = footer_text(&p, 200);
+        assert!(footer.contains(&format!("outline · {} columns too wide   s source", need - 40)), "{footer}");
+        let footer = footer_text(&p, 80);
+        assert_eq!(footer, " Mermaid flowchart · outline   s source   y copy source   c copy outline");
+    }
+
+    #[test]
+    fn a_short_width_hint_shows_whole_in_a_narrow_window() {
+        // Four boxes: drawn at about 47 columns, so with a small reading
+        // width the hint can show in a window too narrow for the full label.
+        let mut p = pager(
+            "```mermaid\nflowchart TD\nA[Start] --> B[Alpha service] & C[Beta service] & D[Gamma service] \
+             & E[Delta service]\n```\n",
+        );
+        p.max_width = 20;
+        p.rebuild(20);
+        p.next_target(true);
+        let need = p.view.diagrams[0].draws_at.expect("too wide");
+        p.window_w = need;
+        let footer = footer_text(&p, need as u16 + 2);
+        assert!(need + 2 < 61, "the full label would fit at {need}");
+        assert!(footer.starts_with(&format!(" needs --width {need}   s source")), "{footer}");
+        let footer = footer_text(&p, 20);
+        assert_eq!(footer, format!(" needs --width {need}"));
+    }
+
+    #[test]
+    fn the_width_hint_counts_markers_left_out_for_lack_of_room() {
+        // At these widths a list marker or quote bar is left out, so the
+        // diagram gets more of the width than it will at the width named.
+        for (doc, at) in [
+            (format!("1. Item\n\n{}", wide_diagram("   ")), 10),
+            (format!("- Item\n  - Nested\n\n{}", wide_diagram("    ")), 10),
+            (wide_diagram("> > > > > > > "), 20),
+            (format!("> [!NOTE]\n{}", wide_diagram("> ")), 9),
+        ] {
+            let mut p = pager(&doc);
+            p.rebuild(at);
+            let need = p.view.diagrams[0].draws_at.expect("too wide");
+            p.rebuild(need);
+            assert_eq!(p.view.diagrams[0].shown, Shown::Drawing, "{doc} at {need}");
+        }
+
+        // Each block counts only the bars and markers it sits behind.
+        let doc = format!("> [!NOTE]\n{}\n1. Item\n\n{}\n{}", wide_diagram("> "), wide_diagram("   "), wide_diagram(""));
+        let mut p = pager(&doc);
+        p.rebuild(40);
+        let at: Vec<usize> = p.view.diagrams.iter().map(|d| d.draws_at.expect("too wide")).collect();
+        assert_eq!(at, [at[2] + 2, at[2] + 3, at[2]], "alert, list item, top level");
     }
 
     #[test]

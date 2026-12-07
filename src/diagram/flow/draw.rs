@@ -97,6 +97,7 @@ pub fn draw_with(
         width,
         labels: painted.labels,
         notes: Vec::new(),
+        short_by: None,
     };
     Ok(Checked { drawing, problems })
 }

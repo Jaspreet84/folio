@@ -111,6 +111,19 @@ A cycle and a self-loop:
              └─────────┘
 ────────────────────────────────────────
 
+A fan-out that is too wide for narrow
+screens, where the outline says by how
+much:
+
+── mermaid · flowchart (outline) ───────
+Start ─▸ Alpha service
+Start ─▸ Beta service
+Start ─▸ Gamma service
+Start ─▸ Delta service
+Start ─▸ Epsilon service
+Start ─▸ Zeta service
+───────────────── 31 columns too wide ──
+
 Labels in other scripts:
 
 ── mermaid · flowchart ─────────────────

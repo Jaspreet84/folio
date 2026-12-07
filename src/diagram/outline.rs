@@ -352,7 +352,16 @@ impl Out {
             self.push(rows, label);
         }
         let width = self.rows.iter().map(|r| r.iter().map(|(_, s)| width(s)).sum::<usize>()).max().unwrap_or(0);
-        Drawing { kind, title: None, step: None, rows: self.rows, width, labels: self.labels, notes: Vec::new() }
+        Drawing {
+            kind,
+            title: None,
+            step: None,
+            rows: self.rows,
+            width,
+            labels: self.labels,
+            notes: Vec::new(),
+            short_by: None,
+        }
     }
 }
 

@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use ratatui::style::{Modifier, Style};
 
 use crate::diagram::{self, Charset, Diagrams, Drawing, Kind, Mode, Outcome, Request, Role};
-use crate::doc::{Align, Block, BlockKind, Definition, Document, Inline, Item, plain_text};
+use crate::doc::{AlertKind, Align, Block, BlockKind, Definition, Document, Inline, Item, plain_text};
 use crate::highlight::Highlighter;
 use crate::table::{MIN_CAP, column_widths};
 use crate::text::{Seg, Tok, fit, wrap_code, segs_text, segs_width, truncate, width, wrap};
@@ -96,6 +96,10 @@ pub struct DiagramRef {
     pub drawing: Option<String>,
     /// A note for the footer: why it wasn't drawn, or how it was drawn.
     pub detail: Option<String>,
+    /// For an outline shown because no drawing fits: a layout width that
+    /// draws it, with room for its narrowest drawing that passes its checks
+    /// and for every bar and marker it sits behind.
+    pub draws_at: Option<usize>,
 }
 
 impl DiagramRef {
@@ -242,7 +246,8 @@ impl Rendered {
 pub fn layout(doc: &Document, width: usize, theme: &Theme, hl: &mut Highlighter, dg: &mut Diagrams) -> Rendered {
     let width = width.max(1);
     dg.begin_layout();
-    let mut l = Layouter { theme, hl, dg, list_depth: 0, links: Vec::new(), diagrams: Vec::new(), seen: HashMap::new() };
+    let mut l =
+        Layouter { theme, hl, dg, list_depth: 0, indent: 0, links: Vec::new(), diagrams: Vec::new(), seen: HashMap::new() };
     let mut out = l.blocks(&doc.blocks, width, false);
     out.width = width;
     out.links = l.links;
@@ -331,6 +336,10 @@ struct Layouter<'t, 'h, 'd> {
     hl: &'h mut Highlighter,
     dg: &'d mut Diagrams,
     list_depth: usize,
+    /// Columns taken by the bars and markers of the blocks the current block
+    /// sits in, counted even where one was left out for lack of room. At
+    /// `width + indent` columns or more, every one of them is shown.
+    indent: usize,
     links: Vec<String>,
     diagrams: Vec<DiagramRef>,
     /// Diagrams seen so far, by source hash, to number repeats.
@@ -385,19 +394,9 @@ impl Layouter<'_, '_, '_> {
                 self.nested(blocks, width, false, (&bar, &bar), src)
             }
             BlockKind::Alert { kind, title, blocks } => {
-                let style = t.alert[*kind as usize];
-                let bar = [Seg::new("┃ ", style)];
-                let Some(inner) = inner_width(width, 2) else {
-                    return self.blocks(blocks, width, false);
-                };
-                let mut child = Rendered::default();
-                let label = title.clone().unwrap_or_else(|| kind.label().to_string());
-                let label_toks = [Tok::Text(Seg::new(label, style.add_modifier(Modifier::BOLD)))];
-                child.nest(paragraph(&label_toks, inner, src), &[], &[]);
-                let body = self.blocks(blocks, inner, false);
-                child.nest(body, &[], &[]);
-                let mut out = Rendered::default();
-                out.nest(child, &bar, &bar);
+                self.indent += 2;
+                let out = self.alert(*kind, title.as_deref(), blocks, width, src);
+                self.indent -= 2;
                 out
             }
             BlockKind::List { ordered, start, tight, items } => {
@@ -441,6 +440,25 @@ impl Layouter<'_, '_, '_> {
         }
     }
 
+    /// An alert: its title and blocks behind a bar, or without the bar when
+    /// there is no room for it.
+    fn alert(&mut self, kind: AlertKind, title: Option<&str>, blocks: &[Block], width: usize, src: usize) -> Rendered {
+        let style = self.theme.alert[kind as usize];
+        let bar = [Seg::new("┃ ", style)];
+        let Some(inner) = inner_width(width, 2) else {
+            return self.blocks(blocks, width, false);
+        };
+        let mut child = Rendered::default();
+        let label = title.map_or_else(|| kind.label().to_string(), str::to_string);
+        let label_toks = [Tok::Text(Seg::new(label, style.add_modifier(Modifier::BOLD)))];
+        child.nest(paragraph(&label_toks, inner, src), &[], &[]);
+        let body = self.blocks(blocks, inner, false);
+        child.nest(body, &[], &[]);
+        let mut out = Rendered::default();
+        out.nest(child, &bar, &bar);
+        out
+    }
+
     /// Lay out `blocks` indented behind a prefix, or without the prefix when
     /// there is no room for it.
     fn nested(
@@ -452,7 +470,9 @@ impl Layouter<'_, '_, '_> {
         src: usize,
     ) -> Rendered {
         let mut out = Rendered::default();
-        match inner_width(width, segs_width(first)) {
+        let prefix = segs_width(first);
+        self.indent += prefix;
+        match inner_width(width, prefix) {
             Some(inner) => {
                 let child = self.blocks(blocks, inner, tight);
                 if child.lines.is_empty() {
@@ -463,6 +483,7 @@ impl Layouter<'_, '_, '_> {
             }
             None => out = self.blocks(blocks, width, tight),
         }
+        self.indent -= prefix;
         out
     }
 
@@ -564,7 +585,8 @@ impl Layouter<'_, '_, '_> {
         let key = (hash, *seen);
         *seen += 1;
         let id = self.diagrams.len() as u32;
-        let mut info = DiagramRef { source: source.to_string(), key, kind: None, shown: Shown::Source, drawing: None, detail: None };
+        let mut info =
+            DiagramRef { source: source.to_string(), key, kind: None, shown: Shown::Source, drawing: None, detail: None, draws_at: None };
         let out = if !closed {
             let why = "the code fence isn't closed";
             info.detail = Some(why.into());
@@ -578,6 +600,9 @@ impl Layouter<'_, '_, '_> {
                     info.shown = if d.step.is_some() { Shown::Drawing } else { Shown::Outline };
                     info.drawing = Some(d.text());
                     info.detail = (!d.notes.is_empty()).then(|| d.notes.join("; "));
+                    // Wider, a bar or marker left out for lack of room may come
+                    // back, so count them all.
+                    info.draws_at = d.short_by.map(|n| width + n + self.indent);
                     self.framed(id, &d, width, src)
                 }
                 Outcome::Source(why) => {

@@ -378,15 +378,18 @@ Still to check by hand on a Mac: real Finder clicks, macOS 26 on Intel,
 macOS 13 and 14 (no CI runners), a Mac without Xcode tools, the 26.4+
 confirmation prompt, and terminals other than Terminal.app.
 
-## Phase 3 status: Mermaid diagrams (2026-10-28)
+## Phase 3 status: Mermaid diagrams (2026-10-29)
 
-Built on the `mermaid` branch, not merged into master yet. This is milestones
-M0 to M2 of the Mermaid plan; the rest of Phase 3 is not started.
+Merged into master on 2026-10-28. This is milestones M0 to M2 of the
+Mermaid plan; the rest of Phase 3 is not started.
 
 - Flowcharts without subgraphs are drawn as text. When the normal drawing
   is too wide, folio tries narrower forms (compact, shorter label lines,
   turned top-down) before it shows an outline. Every drawing is checked
   first: its lines must join exactly the nodes the source links.
+- An outline shown because nothing fits says why in its bottom rule: "12
+  columns too wide", or "no drawing passed the checks". When only the
+  reading width is in the way, the footer names the `--width` that draws it.
 - Flowcharts with subgraphs get an outline of their groups and edges, and
   sequence diagrams get a numbered transcript. Other diagram types,
   unsupported syntax and unclosed fences show their source with a reason
@@ -398,7 +401,7 @@ M0 to M2 of the Mermaid plan; the rest of Phase 3 is not started.
   about 24,000 real diagrams, then went through two rounds of review and
   fixes. Some fixes change drawings on purpose, so these now differ from
   the prototype.
-- 231 tests (154 in `src/diagram`). New ones cover the parsers, every
+- 236 tests (156 in `src/diagram`). New ones cover the parsers, every
   ladder step, the checks, random graphs that must never panic, outlines
   at every width from 1 to 120, and focus kept across a relayout and a
   reload. A `diagrams` fixture adds snapshots and joins the width check.
@@ -418,9 +421,9 @@ in building the prototype (release build):
 | Over the work limit or the size caps | ≤ 0.2% | 0.1% (5 diagrams) |
 
 98.6% of sequence diagrams parse. A diagram that reaches the work limit
-(500,000 steps, roughly 17 to 33 ms) gets its outline. The last gate, a
-readability review of 50 diagrams against other tools, needs a person and
-is still to do.
+(500,000 steps, roughly 17 to 33 ms) before a drawing fits gets its
+outline. The last gate, a readability review of 50 diagrams against other
+tools, needs a person and is still to do.
 
 Known gaps and next steps:
 
@@ -429,7 +432,8 @@ Known gaps and next steps:
   documents with many diagrams, and segment splitting in the router.
 - M3b: subgraph frames. M4: drawn sequence diagrams.
 - M5: a full-screen viewer. Until then `Enter` copies the source, and a
-  diagram too wide for the screen shows only its outline.
+  diagram too wide for the screen shows only its outline, with a note
+  saying how many more columns it needs.
 - Not done yet: style snapshots, a light-background terminal check and a
   glyph check on Mac terminals.
 

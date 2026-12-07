@@ -117,6 +117,9 @@ pub struct Drawing {
     pub labels: Vec<LabelRef>,
     /// Shown in the bottom rule, for example "drawn top-down to fit".
     pub notes: Vec<String>,
+    /// For an outline shown because no drawing fits: how many more columns
+    /// the narrowest drawing that passes its checks needs.
+    pub short_by: Option<usize>,
 }
 
 impl Drawing {
@@ -232,6 +235,14 @@ pub const MAX_EVENTS: usize = 500;
 pub const MAX_PARSE: usize = 4 * MAX_SOURCE;
 
 const TOO_LARGE: &str = "too large to draw here";
+const NO_CLEAN_DRAWING: &str = "no drawing passed the checks";
+
+/// The note on an outline shown because the narrowest drawing that passes
+/// its checks is `n` columns too wide. The number comes first, so cutting
+/// the note to fit a narrow rule never cuts it.
+fn too_wide(n: usize) -> String {
+    format!("{n} column{} too wide", if n == 1 { "" } else { "s" })
+}
 
 /// Entries the cache keeps before evicting the least recently used.
 const CACHE_CAP: usize = 1024;
@@ -386,6 +397,7 @@ pub fn render(source: &str, req: &Request, dg: &mut Diagrams) -> Outcome {
     let width = req.width;
     let long = source.len() > MAX_SOURCE;
     let mut extra = Vec::new();
+    let mut short_by = None;
     match &mut entry.parsed {
         Parsed::Failed(why) => Outcome::Source(why.clone()),
         Parsed::Seq(sd) => {
@@ -410,6 +422,10 @@ pub fn render(source: &str, req: &Request, dg: &mut Diagrams) -> Outcome {
                 let prep = prep.get_or_insert_with(|| flow::prep::prepare(graph, &mut entry.work));
                 match prep {
                     Ok(prep) => {
+                        // The width of the narrowest drawing that passes its
+                        // checks but doesn't fit.
+                        let mut narrowest: Option<usize> = None;
+                        let mut ran_out = false;
                         for &step in ladder(graph.dir) {
                             let cached = entry.drawings.iter().find(|(s, c, _)| *s == step && *c == req.charset);
                             let result = match cached {
@@ -426,16 +442,30 @@ pub fn render(source: &str, req: &Request, dg: &mut Diagrams) -> Outcome {
                                 }
                             };
                             match result {
-                                Ok((d, problems)) if !problems.any() && d.width <= width => {
-                                    return Outcome::Drawn(d);
+                                Ok((d, problems)) if !problems.any() => {
+                                    if d.width <= width {
+                                        return Outcome::Drawn(d);
+                                    }
+                                    narrowest = Some(narrowest.map_or(d.width, |n| n.min(d.width)));
                                 }
                                 Ok(_) => {}
                                 Err(NotDrawn::TooLarge) => {
-                                    extra.push(TOO_LARGE.into());
+                                    ran_out = true;
                                     break;
                                 }
                                 Err(NotDrawn::Unsupported(why)) => return Outcome::Source(why),
                             }
+                        }
+                        // Nothing fits and passes. A drawing that passed is
+                        // shown at a wider width, even when the work limit
+                        // stopped the narrower steps, so say how much wider.
+                        if let Some(n) = narrowest {
+                            short_by = Some(n - width);
+                            extra.push(too_wide(n - width));
+                        } else if ran_out {
+                            extra.push(TOO_LARGE.into());
+                        } else {
+                            extra.push(NO_CLEAN_DRAWING.into());
                         }
                     }
                     Err(NotDrawn::TooLarge) => extra.push(TOO_LARGE.into()),
@@ -445,6 +475,7 @@ pub fn render(source: &str, req: &Request, dg: &mut Diagrams) -> Outcome {
             let d = outline_for(&mut entry.outlines, width, title, || {
                 let mut d = outline::flow_outline(graph, width);
                 d.notes.extend(extra);
+                d.short_by = short_by;
                 d
             });
             Outcome::Outline(d)
@@ -550,6 +581,60 @@ mod tests {
             Outcome::Drawn(d) => assert_eq!(d.notes, ["drawn top-down", "simplified"]),
             _ => panic!("not drawn"),
         }
+    }
+
+    /// Six boxes side by side: wider than 40 columns at every step.
+    const FAN_OUT: &str = "flowchart TD\nA[Start] --> B[Alpha service] & C[Beta service] & D[Gamma service] \
+                           & E[Delta service] & F[Epsilon service] & G[Zeta service]";
+
+    #[test]
+    fn an_outline_says_why_nothing_was_drawn() {
+        let d = outline(FAN_OUT, 40);
+        let n = d.short_by.expect("a drawing passed its checks");
+        assert_eq!(d.notes, [format!("{n} columns too wide")]);
+        // That many more columns draw it; one fewer is one column short.
+        let req = Request { width: 40 + n, charset: Charset::Unicode };
+        assert!(matches!(render(FAN_OUT, &req, &mut Diagrams::default()), Outcome::Drawn(_)));
+        let d = outline(FAN_OUT, 39 + n);
+        assert_eq!(d.notes, ["1 column too wide"]);
+        assert_eq!(d.short_by, Some(1));
+
+        // When every step fails a check, a wider window won't help.
+        let d = outline("flowchart TD\nA@{shape: text, label: \"Retry\"}\nA --> A\nA --> B", 200);
+        assert_eq!(d.notes, [NO_CLEAN_DRAWING]);
+        assert_eq!(d.short_by, None);
+
+        // Subgraphs keep their own note.
+        let d = outline("flowchart TD\nsubgraph G\nA --> B\nend", 200);
+        assert_eq!(d.notes, ["subgraphs aren't drawn yet"]);
+        assert_eq!(d.short_by, None);
+    }
+
+    #[test]
+    fn a_drawing_that_passed_before_the_work_ran_out_is_still_offered() {
+        // The work preparation and the first step take.
+        let g = graph(FAN_OUT);
+        let mut work = Work::new(WORK_LIMIT);
+        let prep = flow::prep::prepare(&g, &mut work).expect("prepares");
+        let prepared = WORK_LIMIT - work.left;
+        let normal = flow::draw::draw(&g, &prep, Step::Normal, Charset::Unicode, &mut work).expect("draws");
+        assert!(!normal.problems.any());
+        let req = Request { width: 40, charset: Charset::Unicode };
+
+        // Enough for the first step only: the note says how much wider
+        // that drawing is.
+        let mut dg = Diagrams::default();
+        dg.entry(FAN_OUT).work = Work::new(WORK_LIMIT - work.left);
+        let Outcome::Outline(d) = render(FAN_OUT, &req, &mut dg) else { panic!("not an outline") };
+        assert_eq!(d.notes, [too_wide(normal.drawing.width - 40)]);
+        assert_eq!(d.short_by, Some(normal.drawing.width - 40));
+
+        // Not enough for any step: too large.
+        let mut dg = Diagrams::default();
+        dg.entry(FAN_OUT).work = Work::new(prepared);
+        let Outcome::Outline(d) = render(FAN_OUT, &req, &mut dg) else { panic!("not an outline") };
+        assert_eq!(d.notes, [TOO_LARGE]);
+        assert_eq!(d.short_by, None);
     }
 
     #[test]

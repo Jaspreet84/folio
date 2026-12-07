@@ -41,6 +41,8 @@ struct Stats {
     /// Per width: drawn without subgraphs, drawn of all parsed.
     drawn_plain: [usize; WIDTHS.len()],
     too_large: usize,
+    /// Of those, the ones still drawn at the gate width.
+    too_large_drawn: usize,
     steps_at_gate: BTreeMap<String, usize>,
     fitting_drawings: usize,
     fitting_failed: usize,
@@ -54,6 +56,11 @@ struct Stats {
     times_ms: Vec<f64>,
     shown_too_wide: usize,
     outcomes: BTreeMap<&'static str, usize>,
+    /// The notes on flowchart outlines at the gate width.
+    outline_notes: BTreeMap<String, usize>,
+    /// Outlines that say "N columns too wide" but aren't drawn at N more
+    /// columns, or are drawn at N - 1.
+    broken_promises: usize,
 }
 
 fn main() {
@@ -120,7 +127,10 @@ fn measure(src: &str, s: &mut Stats) {
                 s.flow_subgraphs += 1;
                 return;
             }
-            flowchart(&g, s);
+            if flowchart(&g, s) {
+                let req = Request { width: GATE_WIDTH, charset: Charset::Unicode };
+                s.too_large_drawn += usize::from(matches!(diagram::render(src, &req, &mut Diagrams::default()), Outcome::Drawn(_)));
+            }
         }
         "sequenceDiagram" => {
             s.seq += 1;
@@ -133,8 +143,8 @@ fn measure(src: &str, s: &mut Stats) {
 }
 
 /// Draw a flowchart without subgraphs at every ladder step and record which
-/// step each width would show.
-fn flowchart(g: &FlowGraph, s: &mut Stats) {
+/// step each width would show. True when it ran out of work.
+fn flowchart(g: &FlowGraph, s: &mut Stats) -> bool {
     let start = Instant::now();
     let mut work = Work::new(diagram::WORK_LIMIT);
     let mut results: Vec<(Step, StepResult)> = Vec::new();
@@ -183,13 +193,29 @@ fn flowchart(g: &FlowGraph, s: &mut Stats) {
     {
         s.first_fit_failed += 1;
     }
+    too_large
 }
 
 /// Render through the public API twice with fresh caches: the outcome must
 /// fit and be the same both times.
 fn end_to_end(src: &str, s: &mut Stats) {
     let req = Request { width: GATE_WIDTH, charset: Charset::Unicode };
-    let a = describe(diagram::render(src, &req, &mut Diagrams::default()));
+    let shown = diagram::render(src, &req, &mut Diagrams::default());
+    if let Outcome::Outline(d) = &shown
+        && d.kind == diagram::Kind::Flowchart
+    {
+        let note = d.notes.join("; ");
+        let note = if note.is_empty() { "(none)".to_string() } else { note };
+        let note = if note.ends_with("too wide") { "N columns too wide".to_string() } else { note };
+        *s.outline_notes.entry(note).or_default() += 1;
+        if let Some(n) = d.short_by {
+            let at = |width| diagram::render(src, &Request { width, charset: Charset::Unicode }, &mut Diagrams::default());
+            let drawn = matches!(at(GATE_WIDTH + n), Outcome::Drawn(_));
+            let one_short = matches!(at(GATE_WIDTH + n - 1), Outcome::Outline(d) if d.short_by == Some(1));
+            s.broken_promises += usize::from(!drawn || !one_short);
+        }
+    }
+    let a = describe(shown);
     let b = describe(diagram::render(src, &req, &mut Diagrams::default()));
     assert_eq!(a, b, "output differs between two runs");
     *s.outcomes.entry(a.0).or_default() += 1;
@@ -248,7 +274,10 @@ fn report(s: &Stats, which: &str) {
         "  diagrams with a step failing: text over line {}, false pairs {}, bad cells {}, hard conflicts {}, dropped {}",
         s.problems[0], s.problems[1], s.problems[2], s.problems[3], s.problems[4]
     );
-    println!("  too large (work limit or caps after preparation): {}", s.too_large);
+    println!(
+        "  too large (work limit or caps after preparation): {}, of which drawn at {GATE_WIDTH}: {}",
+        s.too_large, s.too_large_drawn
+    );
     println!("  steps used at {GATE_WIDTH}: {:?}", s.steps_at_gate);
     let mut t = s.times_ms.clone();
     t.sort_by(f64::total_cmp);
@@ -266,4 +295,6 @@ fn report(s: &Stats, which: &str) {
     println!();
     println!("End to end at {GATE_WIDTH} (render twice, fresh cache): {:?}", s.outcomes);
     println!("  shown output wider than {GATE_WIDTH}: {}", s.shown_too_wide);
+    println!("  flowchart outline notes: {:?}", s.outline_notes);
+    println!("  \"N columns too wide\" not drawn at N more columns, or drawn at N - 1: {}", s.broken_promises);
 }

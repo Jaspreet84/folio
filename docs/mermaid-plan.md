@@ -1,6 +1,6 @@
 # Mermaid diagrams in folio: implementation plan
 
-Date: 2026-10-23, updated 2026-10-28. Status: revision 2. Milestones M0 to M2 are built, two rounds of review and fixes have followed, and the owner decisions in section 12 are taken; see "Implementation status" below. Line numbers in `file:line` references are from 2026-10-23 and will drift as the code changes.
+Date: 2026-10-23, updated 2026-10-29. Status: revision 2. Milestones M0 to M2 are built, two rounds of review and fixes have followed, and the owner decisions in section 12 are taken; see "Implementation status" below. Line numbers in `file:line` references are from 2026-10-23 and will drift as the code changes.
 
 This plan replaces the Phase 3 line in PLAN.md, "Mermaid (native text renderer for flowcharts and sequence diagrams; `mmdc` when installed)", with a design that can be built. It starts from the "text-first" proposal, which both first-round reviewers ranked first.
 
@@ -16,17 +16,18 @@ Appendix A maps each review item to the place where this revision handles it.
 **How claims are marked**
 
 - **[V n]**: checked on 2026-10-23 in source *n*. The sources are listed at the end.
-- **[M n]**: measured on 2026-10-23 (M1 to M11) or 2026-10-28 (M12 and M13, folio's own code). Appendix B gives the method and where the scripts are.
+- **[M n]**: measured on 2026-10-23 (M1 to M11), 2026-10-28 (M12 and M13, folio's own code) or 2026-10-29 (M14). Appendix B gives the method and where the scripts are.
 - **[U]**: unverified. This covers estimates, inferences and design guesses.
 - `file:line`: folio's code on 2026-10-23.
 
 ---
 
-## Implementation status (2026-10-28)
+## Implementation status (2026-10-29)
 
-**Built.** Milestones M0, M1 and M2 are built on the `mermaid` branch, and two rounds of review and fixes followed. The work is not merged into master yet. Readers now get:
+**Built.** Milestones M0, M1 and M2 are built, and two rounds of review and fixes followed. The work was merged into master on 2026-10-28. Readers now get:
 
 - flowcharts without subgraphs drawn, using every ladder step (decision 10);
+- an outline when no step fits and passes, with the reason in its bottom rule: "12 columns too wide" or "no drawing passed the checks" (4.6);
 - flowcharts with subgraphs as outlines that list their groups (frames are M3b);
 - sequence diagrams as transcripts (drawing them is M4);
 - the source with a "Not drawn: …" note for other types, unsupported syntax and unclosed fences;
@@ -79,6 +80,12 @@ From the second review round:
 - A fence ended by its quote or list item counts as closed, and a fence name may have one pair of braces, no more (8.1).
 - Diagram titles are found by search (8.4). A sequence diagram's outline is called a transcript in the footer and in the copy message (8.2).
 
+After the merge (2026-10-29):
+
+- An outline shown because no step fits and passes now gives the reason in its bottom rule. When some step passes its checks but is too wide, the note says how many more columns the narrowest such step needs ("12 columns too wide"). The number comes first, so a note cut to fit a narrow rule keeps it. When the work limit stopped the ladder after such a step, the note is the same, because the diagram is drawn when it gets that many more columns. When no step passes, the note is "no drawing passed the checks", or "too large to draw here" if the work limit stopped the ladder first (4.6).
+- When the window has room and only the reading width is in the way, the focused diagram's footer says `needs --width W` in place of the note. W is the reading width at which the diagram is drawn, counting any list marker or quote bar that was left out for lack of room. To show W in full, the footer drops keys after `s source` when it must (8.2). M7 will let diagrams use the whole window instead (7.6).
+- On the held-out sample at 78 columns, the 969 flowchart outlines say: subgraphs 733, too wide 233, too large 2, no drawing passed 1. Each "N columns too wide" outline is drawn at exactly N more columns and is still an outline at N − 1 [M14].
+
 **Gate results** (section 11). Held-out sample, 6,496 blocks; Rust release build; measured after both review rounds [M12].
 
 | Gate | Needs | Prototype | folio |
@@ -90,7 +97,7 @@ From the second review round:
 | 3. Crashes | 0 | 9 | 0 |
 | 3. Same output twice | yes | — | yes |
 | 4. p99, all ladder steps | ≤ 20 ms | 132 ms (Python) | 6.0 ms (p50 1.4 ms, max 23.5 ms) |
-| Over the work limit or the size caps (M3 gate, 6.6) | ≤ 0.2% | — | 0.1% (5 diagrams, shown as outlines) |
+| Over the work limit or the size caps (M3 gate, 6.6) | ≤ 0.2% | — | 0.1% (5 diagrams with every ladder step tried; at 78 columns, 2 of them are still drawn) |
 | 5. 50-diagram readability review | 40 of 50 | — | not done |
 
 - Gate 3 counts differently in the two columns. The prototype's figure counts only the first step that fits at 78 columns. folio's counts every ladder step that fits.
@@ -108,7 +115,6 @@ The review fixes changed more on purpose. Drawings now differ from the prototype
 - The connectivity check can count a false pair when lines end on adjacent border cells of one box side. This was seen only in random graphs with three or more kinds of line between two nodes. A wrong count only moves the diagram on to the next step.
 - Circle and double circle (drawn like a stadium) and hexagon (drawn like a decision) do not get the "simplified" note. Section 3.3 lists them for M3b.
 - Two identical back edges, where one becomes a lane, are drawn twice. The drawing is correct, but redundant.
-- Until M5, an outline shown because no drawing fits has no note in its bottom rule. "Enter: full drawing" comes with the viewer.
 - Statement splitting finds `accTitle:` and `accDescr:` lines only in that exact case. The sequence parser now reads keywords in any case, so `ACCTITLE: a; b` is still split at the `;`.
 
 ---
@@ -718,7 +724,7 @@ pub enum Event {
 | Outcome | When | What the reader sees |
 |---|---|---|
 | Drawn | type supported, every statement parsed, no subgraph (until M3b), and some ladder step fits **and passes the checks** | the drawing between the top and bottom rules; notes ("drawn top-down to fit", "simplified") in the bottom rule |
-| Outline | no step fits and passes; the diagram has subgraphs (until M3b); it is over the size caps or its work limit; or the document's cold-start budget is used up (pager only, filled in later; section 6.6) | outline or transcript wrapped like prose; the bottom rule says why: "Enter: full drawing", "subgraphs aren't drawn yet", "too large to draw here" or "drawing…" |
+| Outline | no step fits and passes; the diagram has subgraphs (until M3b); it is over the size caps or its work limit; or the document's cold-start budget is used up (pager only, filled in later; section 6.6) | outline or transcript wrapped like prose; the bottom rule says why: "12 columns too wide" (with "Enter: full drawing" once the viewer exists), "no drawing passed the checks", "subgraphs aren't drawn yet", "too large to draw here" or "drawing…" |
 | Source | unsupported type or statement, unbalanced `subgraph`/`end`, not a diagram, or an empty diagram | today's code box (`code()`, `layout.rs:445-508`), plus one dim note line "Not drawn: <reason>" (section 8.2) |
 
 ---
@@ -1258,7 +1264,7 @@ Both are ordinary prose flows for search.
   - `Work` counts inner-loop steps: crossing counting, transpose, placement pushes, the router's constraint pairs, cycle breaking and track pass, every canvas cell written and every owner scanned, the checks (each cell and owner, and the owner pairs in shared cells), and rendering.
   - Because cells and owners are counted, the count tracks time: about 15,000 to 29,000 steps per millisecond in a release build. Before the second review, painting, cycle breaking and the checks were mostly not counted. The rate then differed about sevenfold between diagrams, and a dense diagram inside the size caps took 56 to 75 ms per ladder step without reaching the limit.
   - All ladder steps of one diagram share one limit.
-  - When it runs out, the diagram gets the outline with "too large to draw here".
+  - When it runs out before a step that fits and passes, the diagram gets the outline. Its note is "too large to draw here", unless an earlier step passed its checks but was too wide; then the note says how many more columns that step needs ("N columns too wide").
   - The limit is `WORK_LIMIT = 500_000` (`src/diagram/mod.rs`). A diagram that hits it has spent roughly 17 to 33 ms; the plan aimed for about 20 ms. The corpus's p99.9 diagram needs about 400,000. On the held-out sample, 5 diagrams (0.1%) are over the limit or the size caps after preparation [M12]. This limit was planned for M3 and was set after the second review. It replaces M2's provisional 50,000,000.
 - **Viewer.** `render_full` gets 4 times the work limit. If that runs out, the viewer shows the outline and says so. Pressing `Enter` therefore cannot freeze the pager for longer than the limit allows [U: target ≤ 100 ms].
 
@@ -1610,6 +1616,7 @@ Without a focused diagram, `s` and `c` say "Press Tab to pick a diagram, then s"
 
 - A drawing: `Mermaid flowchart · drawn top-down to fit`, followed by `s source  y copy source  c copy drawing`.
 - An outline: `Mermaid flowchart · outline · subgraphs aren't drawn yet`, followed by `s source  y copy source  c copy outline`.
+- An outline that is too wide shows its note, `Mermaid flowchart · outline · 12 columns too wide`. When the window has room and only the reading width is in the way, the note gives way to `Mermaid flowchart · outline · needs --width 112`, and keys after `s source` are dropped if that is the only way to show the number in full.
 - A sequence diagram's outline is called a transcript, as in its top rule: `Mermaid sequence · transcript`, followed by `s source  y copy source  c copy transcript`. After `c`, the message says "Copied the transcript to the …".
 - A source fallback: `Mermaid · not drawn: <reason>`, followed by `y copy`. A diagram the reader switched to source offers `s drawing  y copy`.
 - `Enter view` joins the keys when the viewer exists (M5).
@@ -1856,7 +1863,7 @@ Revision 1 estimated 35 days (planning for 42). That sat at the bottom of the re
 | M6 State diagrams | section 3.5 (composite states need M3b) | state diagrams drawn | 4–5 |
 | Later | class diagrams (compartments, UML heads); subgraph `direction` by recursive layout | | 5 + 2 |
 
-**Status on 2026-10-28.** M0, M1 and M2 are built, on the local `mermaid` branch and not yet committed. Two rounds of review and fixes followed (see "Implementation status" at the top). From M3, the work limit is set (6.6). Some items in the M0 to M2 lists are not done:
+**Status on 2026-10-29.** M0, M1 and M2 are built and were merged into master on 2026-10-28. Two rounds of review and fixes followed, and outlines now say why nothing was drawn (see "Implementation status" at the top). From M3, the work limit is set (6.6). Some items in the M0 to M2 lists are not done:
 
 - M1: the engine seam and stub engine (4.4), and the fixture parse test of mermaid-ascii's inputs (10.2).
 - M2: the style snapshots (10.6); a unit test checks each role's theme style instead. The light-terminal check has not been recorded.
@@ -2007,7 +2014,7 @@ Taken on 2026-10-28. Where the plan recommended a choice, that choice was taken.
 
 ## Appendix B: measurements
 
-Measurements M1 to M11 were made on 2026-10-23, and M12 and M13 on 2026-10-28, on the development machine (Python 3.12 in WSL Ubuntu, and Rust on Windows). The prototype and the measurement scripts are in [`docs/mermaid-prototype/`](mermaid-prototype/README.md), and the paths below are relative to that folder. The GitHub samples, the per-diagram results (`results.jsonl`) and the downloaded verification files are kept outside the repository, because the samples are other people's content.
+Measurements M1 to M11 were made on 2026-10-23, M12 and M13 on 2026-10-28, and M14 on 2026-10-29, on the development machine (Python 3.12 in WSL Ubuntu, and Rust on Windows). The prototype and the measurement scripts are in [`docs/mermaid-prototype/`](mermaid-prototype/README.md), and the paths below are relative to that folder. The GitHub samples, the per-diagram results (`results.jsonl`) and the downloaded verification files are kept outside the repository, because the samples are other people's content.
 
 - **[M1] First prototype and examples.**
   - `proto/proto.py` (about 1,900 lines). Run: `python3 -I proto/proto.py 80 < proto/mock/flow1.mmd`.
@@ -2053,6 +2060,7 @@ Measurements M1 to M11 were made on 2026-10-23, and M12 and M13 on 2026-10-28, o
   - Drawings: `proto2/m2_dump.py` and `examples/mermaid_draw_diff.rs`. Before the changes for edges between the same two nodes (section 6.2 H), 83,350 of 85,228 ladder steps were identical. All 1,878 others were in diagrams whose labels Python's `unicodedata` and the `unicode-width` crate measure differently (emoji with VS16, Arabic lam-alef, Indic marks). With the prototype's width table swapped in, differences remained only in 31 diagrams, where the per-character tables disagree.
   - After those changes, the 14,211 diagrams with none of the affected features still match the prototype exactly. `examples/mermaid_edge_groups.rs` counts the flowcharts with edges that share a drawn line (edges between the same two nodes, two-headed lines, self-loops, lanes) and how their drawings at 78 columns turned out.
   - The second review round changed more parse results and drawings on purpose ("Implementation status" lists the cases). The comparisons were made before that round and were not run again after it.
+- **[M14] Outline notes (2026-10-29).** The [M12] gate now also counts the notes on flowchart outlines at 78 columns. For each "N columns too wide" outline, it renders the diagram again at 78 + N columns, which must draw it, and at 78 + N − 1, which must give an outline one column short. All 233 such outlines on the held-out sample pass, and all 1,034 on the tuning sample. The gate also reports how many diagrams over the work limit are still drawn at 78 columns: 2 of 5 on the held-out sample. The section 11 numbers did not change.
 - **Downloaded verification files** are kept with the samples, outside the repository. The East Asian Width lookups in sections 6.3 and 9 use the EastAsianWidth.txt from source 8.
 
 ---
