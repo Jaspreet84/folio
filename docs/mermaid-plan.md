@@ -83,7 +83,7 @@ From the second review round:
 After the merge (2026-10-29):
 
 - An outline shown because no step fits and passes now gives the reason in its bottom rule. When some step passes its checks but is too wide, the note says how many more columns the narrowest such step needs ("12 columns too wide"). The number comes first, so a note cut to fit a narrow rule keeps it. When the work limit stopped the ladder after such a step, the note is the same, because the diagram is drawn when it gets that many more columns. When no step passes, the note is "no drawing passed the checks", or "too large to draw here" if the work limit stopped the ladder first (4.6).
-- When the window has room and only the reading width is in the way, the focused diagram's footer says `needs --width W` in place of the note. W is the reading width at which the diagram is drawn, counting any list marker or quote bar that was left out for lack of room. To show W in full, the footer drops keys after `s source` when it must (8.2). M7 will let diagrams use the whole window instead (7.6).
+- When the window has room and only the text width is in the way, the focused diagram's footer offers `w full width` as its first key (8.2). W is the text width at which the diagram is drawn, counting any list marker or quote bar that was left out for lack of room. "Room" means the text would be at least W columns wide at full width: the terminal width − 2, or less with the contents pane open beside the text (7.2). On 2026-12-07 this replaced a `needs --width W` hint, when the `+`, `-` and `w` keys for the text width were added (7.6).
 - On the held-out sample at 78 columns, the 969 flowchart outlines say: subgraphs 733, too wide 233, too large 2, no drawing passed 1. Each "N columns too wide" outline is drawn at exactly N more columns and is still an outline at N − 1 [M14].
 
 **Gate results** (section 11). Held-out sample, 6,496 blocks; Rust release build; measured after both review rounds [M12].
@@ -1322,8 +1322,8 @@ Each step is a complete render plus the checks. Ranking, ordering and lane selec
 
 ### 7.2 Which width applies
 
-- **Layout width** (tests and print mode) is `min(--width, terminal)`. `--width` defaults to 100 on a terminal and 80 when piped (`main.rs:133`, `main.rs:156`).
-- **The pager's content width** is the terminal width − 2, capped at the reading width of 100 (`pager.rs:345`). That gives 38 at a 40-column terminal, 78 at 80 and 100 at 120.
+- **Layout width** (tests and print mode) is `min(--width, terminal)`. `--width` defaults to 100 on a terminal and 80 when piped (`main.rs:133`, `main.rs:156`). On a terminal the default is now the width the reader last set (7.6).
+- **The pager's content width** is the terminal width − 2, capped at the reading width of 100 (`pager.rs:345`). That gives 38 at a 40-column terminal, 78 at 80 and 100 at 120. (Since 2026-12-07 the cap starts at the `--width` given for the run, or else at the width the reader last set with `+`, `-` or `w` (100 at first), and those keys change it while reading. There is no cap at full width, including `--width full`. See 7.6.)
 - **With the contents pane open** (`t`) on a terminal 70 or more columns wide, the pane takes `w / 3` columns, clamped to 24–36, plus one separator column (`pager.rs:335-338`). The content width becomes `w − pane − 3`: **51 at 80 columns**, 64 at 100 and 81 at 120.
   - At 51 columns, 67.5% of held-out flowcharts without subgraphs and 45.6% of sequence diagrams are drawn. At 78 columns the figures are 92.9% and 78.6% [M7].
   - Opening the pane on an 80-column terminal therefore turns about a quarter of flowcharts and a third of sequence diagrams into outlines, and changes the document's line count.
@@ -1535,6 +1535,7 @@ All figures below use that definition. Revision 1 checked only the width, and on
   The gains on the held-out sample are smaller than revision 1 suggested.
 - **The work.** It needs an x-offset on `RLine`, which touches drawing, search highlights, focus painting and the OSC 8 re-print.
 - **Proposal.** Do it as M7, after M5, for diagrams and wide tables together (decision 5). PLAN.md now leaves it to Phase 4.
+- **Since 2026-12-07** the reader can widen all of the text: `+` and `-` change the width 10 columns at a time, `w` switches to the whole window and back, and folio remembers the choice. So a reader on a wide screen can get the 158-column figures above today. M7 would still let a diagram or table be wider than the text around it.
 
 ---
 
@@ -1616,7 +1617,7 @@ Without a focused diagram, `s` and `c` say "Press Tab to pick a diagram, then s"
 
 - A drawing: `Mermaid flowchart · drawn top-down to fit`, followed by `s source  y copy source  c copy drawing`.
 - An outline: `Mermaid flowchart · outline · subgraphs aren't drawn yet`, followed by `s source  y copy source  c copy outline`.
-- An outline that is too wide shows its note, `Mermaid flowchart · outline · 12 columns too wide`. When the window has room and only the reading width is in the way, the note gives way to `Mermaid flowchart · outline · needs --width 112`, and keys after `s source` are dropped if that is the only way to show the number in full.
+- An outline that is too wide shows its note, `Mermaid flowchart · outline · 12 columns too wide`. When the window has room and only the text width is in the way, the keys start with `w full width`, and `w` draws the diagram. A note that doesn't fit whole beside the keys is left out (the bottom rule still shows it), and keys that don't fit are cut from the end, so `w` stays.
 - A sequence diagram's outline is called a transcript, as in its top rule: `Mermaid sequence · transcript`, followed by `s source  y copy source  c copy transcript`. After `c`, the message says "Copied the transcript to the …".
 - A source fallback: `Mermaid · not drawn: <reason>`, followed by `y copy`. A diagram the reader switched to source offers `s drawing  y copy`.
 - `Enter view` joins the keys when the viewer exists (M5).

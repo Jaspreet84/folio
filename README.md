@@ -25,7 +25,8 @@ folio docs/                 # pick a file in a folder
 curl -s URL | folio         # read from stdin
 folio --paging never FILE   # print, like cat
 folio --color never FILE    # plain text, no escape codes
-folio --width 80 FILE       # narrower reading width (default 100)
+folio --width 80 FILE       # text 80 columns wide, for this run only
+folio --width full FILE     # text as wide as the window, for this run only
 folio --theme light FILE    # force the light theme (default: ask the terminal)
 folio --no-watch FILE       # don't reload when the file changes
 folio --diagrams source FILE  # show Mermaid source instead of drawing it
@@ -45,6 +46,8 @@ reload by themselves when they change on disk.
 | `50%` | Go to a percentage |
 | `]]` / `[[` (or `}` / `{`) | Next / previous heading |
 | `t` | Contents pane |
+| `+` / `-` | Wider / narrower text, 10 columns at a time |
+| `w` | Text as wide as the window, or back to the width you set |
 | `Ctrl-P` | Jump to a heading by name |
 | `/`, `n` / `N` | Search, next / previous match |
 | `Tab` / `Shift-Tab` | Next / previous link, code block or diagram |
@@ -60,7 +63,13 @@ reload by themselves when they change on disk.
 | `?` | Help |
 | `q` | Quit |
 
-A number before a motion repeats it: `5j`, `3]]`.
+A number before a motion repeats it: `5j`, `3]]`. It also works with `+`
+and `-`: `3+` makes the text 30 columns wider.
+
+The text is 100 columns wide at first, centered in wider windows. On a wide
+screen, press `w` to use the whole window, or `+` and `-` to pick a width.
+folio remembers the width you set and uses it the next time. `--width`
+sets it for one run without changing what folio remembers.
 
 Links to other Markdown files open in folio; web links open in your browser.
 Local files that aren't Markdown are never opened, so a document can't make
@@ -77,10 +86,9 @@ diagram, the bottom one carries notes such as "drawn top-down to fit".
   outline instead: one line per edge (`Receive order ─▸ In stock?`), which
   always fits and keeps every fact. Its bottom rule says how many more
   columns the drawing needs, for example "12 columns too wide".
-- folio's text is at most 100 columns wide, even in a wider window, and
-  diagrams get the same width. If a diagram needs more, start folio with a
-  larger `--width`. When the window has room, press Tab to focus the
-  diagram, and the footer names the width to use ("needs --width 112").
+- Diagrams get the same width as the text. If a diagram needs more and the
+  window has room, press Tab to focus it: the footer offers `w full width`,
+  and `w` draws it.
 - Every drawing is checked before it is shown: lines that seem to join nodes
   no edge joins, overlapping lines, or text over a line send the diagram to
   the outline instead of showing something misleading ("no drawing passed
@@ -125,10 +133,12 @@ can't start, the window stays open to show why.
 
 ## Where folio keeps things
 
-Reading positions and marks go in `~/.local/state/folio/state.json` on Linux
-and `~/Library/Application Support/folio/state.json` on macOS (or
+Reading positions, marks and the text width go in
+`~/.local/state/folio/state.json` on Linux and
+`~/Library/Application Support/folio/state.json` on macOS (or
 `$XDG_STATE_HOME/folio/`, or the file named by `FOLIO_STATE_FILE`). The file
-holds the paths of the last 500 files you read; delete it to forget them.
+holds the paths of the last 500 files you read; delete it to forget them
+and go back to 100-column text.
 
 ## Test
 

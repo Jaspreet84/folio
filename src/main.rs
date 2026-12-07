@@ -8,7 +8,7 @@ use clap::{CommandFactory, Parser, ValueEnum};
 use folio::diagram::{self, Diagrams};
 use folio::finder::{self, Terminal};
 use folio::highlight::Highlighter;
-use folio::pager::{Options, Page, Pager, Start};
+use folio::pager::{DEFAULT_WIDTH, Options, Page, Pager, Start};
 use folio::theme::{self, Depth, Theme};
 use folio::{ansi, layout, links, state};
 
@@ -44,9 +44,10 @@ struct Args {
     #[arg(long, value_enum, default_value_t = ThemeChoice::Auto)]
     theme: ThemeChoice,
 
-    /// Maximum reading width in columns (default 100; 80 when not printing
-    /// to a terminal).
-    #[arg(long, short = 'w')]
+    /// Text width in columns, or "full" for the whole window. In a terminal
+    /// the default is the width last set with +, - or w while reading (100 at
+    /// first); when not printing to a terminal it is 80.
+    #[arg(long, short = 'w', value_name = "COLUMNS", value_parser = parse_width)]
     width: Option<usize>,
 
     /// Don't reload the document when its file changes.
@@ -194,8 +195,15 @@ fn run() -> Result<()> {
         let cols = std::env::var("COLUMNS").ok().and_then(|c| c.parse().ok()).unwrap_or(80);
         (cols, 24)
     };
-    let max_width = args.width.unwrap_or(if stdout_tty { 100 } else { 80 }).max(10);
-    let options = Options { max_width, watch: !args.no_watch, state_file: state::default_path() };
+    let state_file = state::default_path();
+    let saved = || state_file.as_deref().and_then(|p| state::State::load(p).width).map(state::Width::limit);
+    let max_width = match args.width {
+        Some(w) => w,
+        None if stdout_tty => saved().unwrap_or(DEFAULT_WIDTH),
+        None => 80,
+    }
+    .max(10);
+    let options = Options { max_width, watch: !args.no_watch, state_file };
 
     let folder = args.file.as_deref().filter(|p| p.is_dir()).map(Path::to_path_buf);
     let page = match (folder, args.file.as_deref()) {
@@ -294,6 +302,14 @@ fn print(rendered: &layout::Rendered, color: bool, theme: &Theme, base: Option<&
     }
 }
 
+/// `--width`: a number of columns, or "full" (`usize::MAX`, the whole window).
+fn parse_width(s: &str) -> Result<usize, String> {
+    if s.eq_ignore_ascii_case("full") {
+        return Ok(usize::MAX);
+    }
+    s.parse().map_err(|_| format!("expected a number of columns or \"full\", not {s:?}"))
+}
+
 fn find_readme(dir: &Path) -> Result<PathBuf> {
     for name in ["README.md", "readme.md", "Readme.md", "README.markdown", "README", "index.md"] {
         let candidate = dir.join(name);
@@ -302,4 +318,22 @@ fn find_readme(dir: &Path) -> Result<PathBuf> {
         }
     }
     bail!("{} is a folder with no README.md (in a terminal, folio lists its Markdown files)", dir.display())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn width_takes_columns_or_full() {
+        assert_eq!(parse_width("80"), Ok(80));
+        assert_eq!(parse_width("full"), Ok(usize::MAX));
+        assert_eq!(parse_width("Full"), Ok(usize::MAX));
+        assert!(parse_width("wide").unwrap_err().contains("\"full\""));
+        assert!(parse_width("-5").is_err());
+        let args = Args::try_parse_from(["folio", "--width", "full", "x.md"]).unwrap();
+        assert_eq!(args.width, Some(usize::MAX));
+        let args = Args::try_parse_from(["folio", "-w", "120", "x.md"]).unwrap();
+        assert_eq!(args.width, Some(120));
+    }
 }

@@ -71,8 +71,8 @@ need background work.
 ## Rendering rules
 
 - **Headings:** H1 and H2 get a rule underneath; each level has its own color.
-- **Paragraphs:** wrapped to a maximum reading width (default 100 columns),
-  centered on wide terminals.
+- **Paragraphs:** wrapped to the text width (100 columns until the reader
+  changes it with `+`, `-` or `w`), centered on wide terminals.
 - **Lists:** hanging indents, a different bullet per depth, right-aligned
   numbers, ☐/☑ for task items.
 - **Code blocks:** rounded box with the language in the top border, syntax
@@ -110,6 +110,8 @@ need background work.
 | `N%` (e.g. `50%`) | Jump to a percentage |
 | `]]` / `[[` | Next / previous heading |
 | `t` | Contents pane (open, focus, close) |
+| `+` (or `=`) / `-` | Text 10 columns wider / narrower; a count multiplies it |
+| `w` | Text as wide as the window, or back to the width set before |
 | `Ctrl-P` | Contents pane with a filter for jumping to a heading |
 | `/`, `n`/`N` | Search (smart case, live highlights, "3/17" count) |
 | `Tab` / `Shift-Tab` | Focus the next / previous link, code block or diagram |
@@ -155,7 +157,8 @@ A number before a motion repeats it (`5j`, `3]]`).
   the next time you open it, with a "Back where you left off" message.
 - Positions are stored as (source line, offset) pairs, so they survive a
   different terminal width.
-- Positions and marks are saved in `$XDG_STATE_HOME/folio/state.json`,
+- Positions, marks and the text width are saved in
+  `$XDG_STATE_HOME/folio/state.json`,
   otherwise `~/.local/state/folio/state.json` on Linux and
   `~/Library/Application Support/folio/state.json` on macOS.
   `FOLIO_STATE_FILE` overrides the location.
@@ -191,7 +194,8 @@ folio FOLDER                # pick a file in that folder
 cat FILE | folio            # read from stdin
 folio --paging never FILE   # print rendered output, like cat
 folio --color never FILE    # no colors
-folio --width 80 FILE       # set the reading width
+folio --width 80 FILE       # set the text width for this run
+folio --width full FILE     # use the whole window for this run
 folio --theme light FILE    # force a theme (default: ask the terminal)
 folio --no-watch FILE       # don't reload when the file changes
 ```
@@ -389,7 +393,8 @@ Mermaid plan; the rest of Phase 3 is not started.
   first: its lines must join exactly the nodes the source links.
 - An outline shown because nothing fits says why in its bottom rule: "12
   columns too wide", or "no drawing passed the checks". When only the
-  reading width is in the way, the footer names the `--width` that draws it.
+  text width is in the way, the footer offers `w full width`, which draws
+  it (see "Text width" below).
 - Flowcharts with subgraphs get an outline of their groups and edges, and
   sequence diagrams get a numbered transcript. Other diagram types,
   unsupported syntax and unclosed fences show their source with a reason
@@ -439,6 +444,38 @@ Known gaps and next steps:
 
 Details are in [docs/mermaid-plan.md](docs/mermaid-plan.md), under
 "Implementation status".
+
+## Text width (2026-12-07)
+
+The text was capped at 100 columns, so on a wide monitor it sat in a narrow
+strip in the middle, and wide tables wrapped every cell. Now the reader
+sets the width:
+
+- `+` and `-` make the text 10 columns wider or narrower, starting from the
+  width shown. A count multiplies the step (`3+` is 30 columns). Widening
+  to the window's edge or past it switches to the whole window. 10 columns
+  is the narrowest.
+- `w` switches between the whole window and the width set before. Each of
+  these keys shows the new width in the footer.
+- The width is saved in the state file as soon as it changes, as
+  `"width": {"columns": 140}`. While the text fills the window, `"full":
+  true` is added, and the 140 is kept so that `w` can go back to it in a
+  later run. folio uses the saved width the next time it runs in a
+  terminal. `--width N` or `--width full` sets the width for one run and
+  saves nothing; a key pressed during that run does save. A width folio
+  can't read is ignored, and the rest of the file still loads.
+- Output that doesn't go to a terminal (a pipe or a file) still defaults to
+  80 columns and ignores the saved width. In a terminal, `--paging never`
+  and a short document printed instead of paged use the saved width, like
+  the pager.
+- When a diagram is shown as an outline but would be drawn at the window's
+  full width, its footer offers `w full width` as the first key. This
+  replaces the old `needs --width W` hint, which meant restarting folio.
+
+Tested with unit tests for the keys, messages, saving and `--width`
+parsing, and in a 200-column tmux window: `w` fills columns 2 to 199, the
+width survives a restart, and `--width 80` leaves the saved width alone.
+The help screen still fits in 24 rows.
 
 ## Testing
 

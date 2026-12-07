@@ -23,7 +23,7 @@ use crate::layout::{self, Rendered, Shown, TargetKind};
 use crate::links::{self, LinkAction};
 use crate::picker::{self, Picker, fuzzy_match};
 use crate::search::{self, Match};
-use crate::state::{self, GlobalMark, Pos, State};
+use crate::state::{self, GlobalMark, Pos, State, Width};
 use crate::text::{truncate, width};
 use crate::theme::Theme;
 
@@ -38,6 +38,10 @@ const SCAN_REFRESH: Duration = Duration::from_millis(50);
 /// How many places the back list keeps.
 const MAX_HISTORY: usize = 200;
 
+/// The text width when none is set, and how much `+` and `-` change it.
+pub const DEFAULT_WIDTH: usize = 100;
+const WIDTH_STEP: usize = 10;
+
 const HELP: &[(&str, &str)] = &[
     ("j k  ↓ ↑", "scroll one line"),
     ("space f  b", "page down / up"),
@@ -46,6 +50,7 @@ const HELP: &[(&str, &str)] = &[
     ("50%", "go to a percentage"),
     ("]] [[  } {", "next / previous heading"),
     ("t", "contents pane"),
+    ("+ -  w", "wider / narrower text, or the whole window"),
     ("Ctrl-P", "jump to a heading by name"),
     ("/  n N", "search, next / previous match"),
     ("Tab  Shift-Tab", "next / previous link, code block or diagram"),
@@ -54,8 +59,7 @@ const HELP: &[(&str, &str)] = &[
     ("s", "switch a diagram between drawing and source"),
     ("c", "copy what a diagram shows"),
     ("H  L", "back / forward"),
-    ("m a   ' a", "set mark a / go to mark a"),
-    ("m A   ' A", "marks A-Z work across files"),
+    ("m a  ' a", "set / go to mark a (A-Z: across files)"),
     ("o", "file picker"),
     ("r  R", "raw Markdown / reload"),
     ("Esc", "clear focus and highlights"),
@@ -161,7 +165,10 @@ pub struct Pager {
     /// Diagrams switched to source in other documents, by path (`None` is
     /// stdin). `dg.as_source` holds the current document's.
     other_toggles: HashMap<Option<PathBuf>, HashSet<(u64, u32)>>,
+    /// The text width limit; `usize::MAX` is the whole window.
     max_width: usize,
+    /// The limit `w` goes back to from the whole window.
+    set_width: usize,
     /// The text width the window allows, before the `max_width` cap.
     window_w: usize,
     raw: bool,
@@ -196,6 +203,7 @@ pub struct Pager {
     state_file: Option<PathBuf>,
     dirty_files: HashSet<String>,
     dirty_marks: HashSet<char>,
+    dirty_width: bool,
     watch: bool,
     last_check: Instant,
 }
@@ -298,6 +306,14 @@ type ScreenLink = (u16, u16, u16, String);
 impl Pager {
     pub fn new(start: Start, theme: Theme, hl: Highlighter, dg: Diagrams, options: Options) -> Pager {
         let state = options.state_file.as_deref().map(State::load).unwrap_or_default();
+        // The width `w` goes back to. Starting at full width, that is the
+        // width saved with it, even when --width full gave the full width.
+        let set_width = match (options.max_width, state.width) {
+            (usize::MAX, Some(saved)) => saved.columns,
+            (usize::MAX, None) => DEFAULT_WIDTH,
+            (n, _) => n,
+        }
+        .max(10);
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let (page, screen, picker, picker_root, pending_at) = match start {
             Start::Page(page) => {
@@ -318,6 +334,7 @@ impl Pager {
             dg,
             other_toggles: HashMap::new(),
             max_width: options.max_width.max(10),
+            set_width,
             window_w: 0,
             raw: false,
             view: Rendered::default(),
@@ -344,6 +361,7 @@ impl Pager {
             state_file: options.state_file,
             dirty_files: HashSet::new(),
             dirty_marks: HashSet::new(),
+            dirty_width: false,
             watch: options.watch,
             last_check: Instant::now(),
         }
@@ -418,7 +436,9 @@ impl Pager {
         };
         let avail = usize::from(text.width);
         let window = if avail > 12 { avail - 2 } else { avail.max(1) };
-        let content = if avail > 12 { window.min(self.max_width) } else { window };
+        // The text width is at least 10, so this only bites in windows wider
+        // than that.
+        let content = window.min(self.max_width);
         let content_x = text.x + ((avail.saturating_sub(content)) / 2) as u16;
         Geometry {
             area,
@@ -720,14 +740,62 @@ impl Pager {
     }
 
     fn save_state(&mut self) {
-        let Some(path) = &self.state_file else { return };
-        match self.state.save(path, &self.dirty_files, &self.dirty_marks) {
-            Ok(()) => {
-                self.dirty_files.clear();
-                self.dirty_marks.clear();
-            }
-            Err(e) => self.message = Some(format!("Can't save reading positions: {e}")),
+        if let Err(e) = self.write_state() {
+            self.message = Some(format!("Can't save folio's state: {e}"));
         }
+    }
+
+    fn write_state(&mut self) -> io::Result<()> {
+        let Some(path) = &self.state_file else { return Ok(()) };
+        self.state.save(path, &self.dirty_files, &self.dirty_marks, self.dirty_width)?;
+        self.dirty_files.clear();
+        self.dirty_marks.clear();
+        self.dirty_width = false;
+        Ok(())
+    }
+
+    // ----- text width ---------------------------------------------------
+
+    /// `+` and `-`: make the text `by` columns wider or narrower than it is
+    /// now. Wider than the window means the whole window.
+    fn widen(&mut self, by: isize) {
+        let now = self.view.width.max(1);
+        let to = now.saturating_add_signed(by * WIDTH_STEP as isize).max(10);
+        if by > 0 && self.max_width == usize::MAX {
+            self.message = Some("The text already fills the window".into());
+            return;
+        }
+        if by < 0 && now <= 10 {
+            self.message = Some("The text is as narrow as it goes".into());
+            return;
+        }
+        self.set_max_width(if by > 0 && to >= self.window_w { usize::MAX } else { to });
+    }
+
+    /// `w`: switch between the whole window and the width set before.
+    fn toggle_full_width(&mut self) {
+        self.set_max_width(if self.max_width == usize::MAX { self.set_width } else { usize::MAX });
+    }
+
+    fn set_max_width(&mut self, width: usize) {
+        if width != usize::MAX {
+            self.set_width = width;
+        }
+        self.max_width = width;
+        let text = match width {
+            usize::MAX => format!("Text width: the whole window (w goes back to {})", self.set_width),
+            n if n > self.window_w && self.window_w > 0 => {
+                format!("Text width: {n} columns (the window shows {})", self.window_w)
+            }
+            n => format!("Text width: {n} columns"),
+        };
+        // Like a mark, the width is saved at once, so it survives a crash.
+        self.state.width = Some(Width { columns: self.set_width, full: width == usize::MAX });
+        self.dirty_width = true;
+        self.message = Some(match self.write_state() {
+            Ok(()) => text,
+            Err(e) => format!("{text} (can't save it: {e})"),
+        });
     }
 
     fn set_mark(&mut self, c: char) {
@@ -1034,6 +1102,9 @@ impl Pager {
             KeyCode::Char('n') => self.next_match(n, true),
             KeyCode::Char('N') => self.next_match(n, false),
             KeyCode::Char('t') => self.toggle_toc(),
+            KeyCode::Char('+' | '=') => self.widen(n as isize),
+            KeyCode::Char('-') => self.widen(-(n as isize)),
+            KeyCode::Char('w') => self.toggle_full_width(),
             KeyCode::Tab => self.next_target(true),
             KeyCode::BackTab => self.next_target(false),
             KeyCode::Char('y') => self.copy_focused(),
@@ -1530,21 +1601,15 @@ impl Pager {
     fn draw_target_info(&self, buf: &mut Buffer, rect: Rect, room: usize, i: usize) {
         let t = &self.theme;
         let key = t.bar.add_modifier(Modifier::BOLD);
-        let (full, all) = self.target_info(i);
-        let short = self.short_label(i);
-        let hint = self.width_hint(i).is_some();
-        let keys_w = |a: &[(&str, &str)]| -> usize { a.iter().map(|(k, l)| width(k) + width(l) + 4).sum() };
-        // The first that fits whole: the full label beside every key, then
-        // the short one. A width to run folio with is no use cut short, so
-        // for one, keys make way too: the full label keeps at least one.
-        let mut options: Vec<(&str, &[(&str, &str)])> = Vec::new();
-        for label in std::iter::once(full.as_str()).chain(short.as_deref()) {
-            let least = if !hint { all.len() } else if label == full { 1 } else { 0 };
-            options.extend((least..=all.len()).rev().map(|n| (label, &all[..n])));
-        }
-        let fits = |(label, keys): &(&str, &[(&str, &str)])| width(label) + keys_w(keys) + 3 <= room;
-        let (label, actions) = options.iter().find(|o| fits(o)).or(options.last()).copied().unwrap_or((full.as_str(), all));
-        let label = truncate(label, room.saturating_sub(keys_w(actions) + 3).max(10));
+        let (full, actions) = self.target_info(i);
+        let keys_w: usize = actions.iter().map(|(k, l)| width(k) + width(l) + 4).sum();
+        // A note that doesn't fit whole is left out, not cut (the bottom
+        // rule has it).
+        let label = match self.short_label(i) {
+            Some(short) if width(&full) + keys_w + 3 > room => short,
+            _ => full,
+        };
+        let label = truncate(&label, room.saturating_sub(keys_w + 3).max(10));
         let mut spans = vec![Span::raw(" "), Span::styled(label, t.bar_accent), Span::raw("   ")];
         for (k, l) in actions {
             spans.push(Span::styled(*k, key));
@@ -1553,22 +1618,18 @@ impl Pager {
         buf.set_line(rect.x, rect.y, &Line::from(spans), room as u16);
     }
 
-    /// The `--width` that draws the outline at target `i`, when the window
-    /// has room for it and only the reading width is in the way.
-    fn width_hint(&self, i: usize) -> Option<usize> {
-        let TargetKind::Diagram(id) = self.view.targets[i].kind else { return None };
+    /// Whether the outline at target `i` is drawn at the whole window's
+    /// width: the window has room for it, and only the text width setting
+    /// is in the way.
+    fn drawn_at_full_width(&self, i: usize) -> bool {
+        let TargetKind::Diagram(id) = self.view.targets[i].kind else { return false };
         let d = &self.view.diagrams[id as usize];
-        let need = d.draws_at.filter(|_| d.shown == Shown::Outline)?;
-        (need > self.max_width && need <= self.window_w).then_some(need)
+        d.draws_at.filter(|_| d.shown == Shown::Outline).is_some_and(|n| n > self.max_width && n <= self.window_w)
     }
 
     /// The footer's label for target `i` when the full one doesn't fit whole
-    /// beside the keys: the width hint alone, or an outline without its note
-    /// (the bottom rule has the note, uncut).
+    /// beside the keys: an outline without its note.
     fn short_label(&self, i: usize) -> Option<String> {
-        if let Some(need) = self.width_hint(i) {
-            return Some(format!("needs --width {need}"));
-        }
         let TargetKind::Diagram(id) = self.view.targets[i].kind else { return None };
         let d = &self.view.diagrams[id as usize];
         let kind = d.kind.map_or(String::new(), |k| format!(" {k}"));
@@ -1594,12 +1655,7 @@ impl Pager {
                 let outline = d.outline_name();
                 let label = match (d.shown, d.detail.as_deref()) {
                     (Shown::Source, Some(why)) if !switched => format!("Mermaid{kind} · not drawn: {why}"),
-                    // A width that draws it takes the note's place (the
-                    // bottom rule has the note), to keep the label short.
-                    (Shown::Outline, Some(note)) => match self.width_hint(i) {
-                        Some(need) => format!("Mermaid{kind} · {outline} · needs --width {need}"),
-                        None => format!("Mermaid{kind} · {outline} · {note}"),
-                    },
+                    (Shown::Outline, Some(note)) => format!("Mermaid{kind} · {outline} · {note}"),
                     (Shown::Outline, None) => format!("Mermaid{kind} · {outline}"),
                     (_, Some(note)) if !switched => format!("Mermaid{kind} · {note}"),
                     _ => format!("Mermaid{kind}"),
@@ -1608,6 +1664,9 @@ impl Pager {
                     Shown::Drawing => &[("s", "source"), ("y", "copy source"), ("c", "copy drawing")],
                     Shown::Outline if outline == "transcript" => {
                         &[("s", "source"), ("y", "copy source"), ("c", "copy transcript")]
+                    }
+                    Shown::Outline if self.drawn_at_full_width(i) => {
+                        &[("w", "full width"), ("s", "source"), ("y", "copy source"), ("c", "copy outline")]
                     }
                     Shown::Outline => &[("s", "source"), ("y", "copy source"), ("c", "copy outline")],
                     Shown::Source if switched => &[("s", "drawing"), ("y", "copy")],
@@ -1850,57 +1909,198 @@ mod tests {
     }
 
     #[test]
-    fn footer_says_how_to_draw_an_outline_that_is_too_wide() {
+    fn the_keys_fit_a_24_row_terminal() {
+        // The box adds a border row above and below.
+        assert!(HELP.len() + 2 <= 24, "{} keys", HELP.len());
+    }
+
+    /// Press each key in `keys`.
+    fn press(p: &mut Pager, keys: &str) {
+        for c in keys.chars() {
+            p.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+    }
+
+    /// Lay out again, as the run loop does after a key.
+    fn frame(p: &mut Pager) {
+        p.rebuild(p.window_w.min(p.max_width));
+    }
+
+    #[test]
+    fn footer_offers_full_width_for_an_outline_that_is_too_wide() {
         let mut p = pager(&wide_diagram(""));
         p.window_w = 40;
         p.rebuild(40);
         p.next_target(true);
         let need = p.view.diagrams[0].draws_at.expect("too wide");
-        let (label, _) = p.target_info(0);
-        assert_eq!(label, format!("Mermaid flowchart · outline · {} columns too wide", need - 40));
-
-        // A window with room and only the reading width in the way: the
-        // footer names the width instead. Even in the narrowest such
-        // window, keys make way so the whole width shows.
-        p.max_width = 40;
-        p.window_w = need;
-        let (label, _) = p.target_info(0);
-        assert_eq!(label, format!("Mermaid flowchart · outline · needs --width {need}"));
-        let footer = footer_text(&p, need as u16 + 2);
-        assert_eq!(footer, format!(" Mermaid flowchart · outline · needs --width {need}   s source"));
-        // With room to spare, every key is shown.
+        let note = format!("Mermaid flowchart · outline · {} columns too wide", need - 40);
+        let (label, actions) = p.target_info(0);
+        assert_eq!(label, note);
+        // The window is too narrow as well, so no key can draw it.
+        assert_eq!(actions[0], ("s", "source"));
         let footer = footer_text(&p, 200);
-        assert!(footer.ends_with("c copy outline"), "{footer}");
-
-        // The window is too narrow too: widening it comes first.
-        p.window_w = need - 1;
-        assert!(!p.target_info(0).0.contains("--width"));
-        // The note shows whole or not at all, beside every key.
-        p.max_width = 100;
-        let footer = footer_text(&p, 200);
-        assert!(footer.contains(&format!("outline · {} columns too wide   s source", need - 40)), "{footer}");
+        assert_eq!(footer, format!(" {note}   s source   y copy source   c copy outline"));
+        // The note shows whole or not at all.
         let footer = footer_text(&p, 80);
         assert_eq!(footer, " Mermaid flowchart · outline   s source   y copy source   c copy outline");
+
+        // The window has room, and only the text width is in the way.
+        p.set_max_width(40);
+        p.message = None;
+        p.window_w = need;
+        let (label, actions) = p.target_info(0);
+        assert_eq!(label, note);
+        assert_eq!(actions[0], ("w", "full width"));
+        let footer = footer_text(&p, 200);
+        assert_eq!(footer, format!(" {note}   w full width   s source   y copy source   c copy outline"));
+        // The key comes first, so a narrow footer still shows it.
+        let footer = footer_text(&p, 60);
+        assert!(footer.contains("   w full width   s source"), "{footer}");
+
+        // w draws it, and w again goes back to the outline.
+        press(&mut p, "w");
+        frame(&mut p);
+        assert_eq!(p.view.diagrams[0].shown, Shown::Drawing);
+        press(&mut p, "w");
+        frame(&mut p);
+        assert_eq!(p.view.diagrams[0].shown, Shown::Outline);
+        assert_eq!(p.max_width, 40);
+
+        // One column short of room: no offer.
+        p.window_w = need - 1;
+        assert_eq!(p.target_info(0).1[0], ("s", "source"));
     }
 
     #[test]
-    fn a_short_width_hint_shows_whole_in_a_narrow_window() {
-        // Four boxes: drawn at about 47 columns, so with a small reading
-        // width the hint can show in a window too narrow for the full label.
-        let mut p = pager(
-            "```mermaid\nflowchart TD\nA[Start] --> B[Alpha service] & C[Beta service] & D[Gamma service] \
-             & E[Delta service]\n```\n",
-        );
-        p.max_width = 20;
-        p.rebuild(20);
-        p.next_target(true);
-        let need = p.view.diagrams[0].draws_at.expect("too wide");
-        p.window_w = need;
-        let footer = footer_text(&p, need as u16 + 2);
-        assert!(need + 2 < 61, "the full label would fit at {need}");
-        assert!(footer.starts_with(&format!(" needs --width {need}   s source")), "{footer}");
-        let footer = footer_text(&p, 20);
-        assert_eq!(footer, format!(" needs --width {need}"));
+    fn plus_minus_and_w_set_the_text_width() {
+        let mut p = pager("Some words.\n");
+        p.window_w = 150;
+        frame(&mut p);
+        assert_eq!(p.view.width, 100);
+
+        press(&mut p, "+");
+        frame(&mut p);
+        assert_eq!((p.max_width, p.view.width), (110, 110));
+        assert_eq!(p.message.as_deref(), Some("Text width: 110 columns"));
+        assert_eq!(p.state.width, Some(Width { columns: 110, full: false }));
+        assert!(p.dirty_width);
+
+        // A count multiplies the step, and = works like +.
+        press(&mut p, "3-");
+        frame(&mut p);
+        assert_eq!(p.view.width, 80);
+        press(&mut p, "2=");
+        frame(&mut p);
+        assert_eq!(p.view.width, 100);
+
+        // Reaching the window's edge fills the window.
+        press(&mut p, "5+");
+        frame(&mut p);
+        assert_eq!((p.max_width, p.view.width), (usize::MAX, 150));
+        assert_eq!(p.message.as_deref(), Some("Text width: the whole window (w goes back to 100)"));
+        assert_eq!(p.state.width, Some(Width { columns: 100, full: true }));
+        press(&mut p, "+");
+        assert_eq!(p.message.as_deref(), Some("The text already fills the window"));
+
+        // w goes back and forth.
+        press(&mut p, "w");
+        frame(&mut p);
+        assert_eq!(p.view.width, 100);
+        press(&mut p, "w");
+        frame(&mut p);
+        assert_eq!(p.view.width, 150);
+
+        // - starts from what the window shows.
+        press(&mut p, "-");
+        frame(&mut p);
+        assert_eq!((p.max_width, p.view.width), (140, 140));
+
+        // 10 columns is the narrowest.
+        press(&mut p, "99-");
+        frame(&mut p);
+        assert_eq!(p.view.width, 10);
+        press(&mut p, "-");
+        assert_eq!(p.message.as_deref(), Some("The text is as narrow as it goes"));
+        assert_eq!(p.max_width, 10);
+
+        // A width wider than the window (from --width) says what shows.
+        p.set_max_width(200);
+        assert_eq!(p.message.as_deref(), Some("Text width: 200 columns (the window shows 150)"));
+        frame(&mut p);
+        assert_eq!(p.view.width, 150);
+        press(&mut p, "+");
+        assert_eq!(p.max_width, usize::MAX);
+    }
+
+    /// A pager over a short text in a 150-column window, as `main` starts
+    /// it: `max_width` from `--width` or the saved width.
+    fn pager_with(max_width: usize, state_file: Option<PathBuf>) -> Pager {
+        let options = Options { max_width, watch: false, state_file };
+        let theme = Theme::new(true, crate::theme::Depth::None);
+        let page = Page::from_text("test".into(), "Some words.\n".into());
+        let mut p = Pager::new(Start::Page(page), theme, Highlighter::new(), Diagrams::default(), options);
+        p.body_h = 200;
+        p.window_w = 150;
+        frame(&mut p);
+        p
+    }
+
+    #[test]
+    fn the_text_width_is_saved_at_once() {
+        let dir = std::env::temp_dir().join(format!("folio-width-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("state.json");
+        let _ = std::fs::remove_file(&file);
+        let saved = || State::load(&file).width;
+        let (cols, full) = (|n| Some(Width { columns: n, full: false }), |n| Some(Width { columns: n, full: true }));
+
+        let mut p = pager_with(100, Some(file.clone()));
+        press(&mut p, "-");
+        assert_eq!(saved(), cols(90));
+        assert!(!p.dirty_width);
+        // The full width keeps the width w goes back to.
+        press(&mut p, "w");
+        assert_eq!(saved(), full(90));
+
+        // The next run starts at full width, and w goes back to 90.
+        let mut p = pager_with(usize::MAX, Some(file.clone()));
+        press(&mut p, "w");
+        assert_eq!((p.max_width, saved()), (90, cols(90)));
+
+        // A width given for one run is not saved until a key changes it.
+        let mut p = pager_with(60, Some(file.clone()));
+        p.save_state();
+        assert_eq!(saved(), cols(90));
+        // --width full: w goes to the saved width, and saves it unchanged.
+        let mut p = pager_with(usize::MAX, Some(file.clone()));
+        press(&mut p, "w");
+        assert_eq!((p.max_width, saved()), (90, cols(90)));
+
+        // With nothing saved, w goes to the default width.
+        let mut p = pager_with(usize::MAX, None);
+        press(&mut p, "w");
+        assert_eq!(p.max_width, DEFAULT_WIDTH);
+
+        // A width that can't be saved still changes, and says so.
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, "").unwrap();
+        let mut p = pager_with(100, Some(blocker.join("state.json")));
+        press(&mut p, "+");
+        assert_eq!(p.max_width, 110);
+        let msg = p.message.as_deref().unwrap_or_default();
+        assert!(msg.starts_with("Text width: 110 columns (can't save it: "), "{msg}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_narrow_text_width_applies_in_a_small_window() {
+        let mut p = pager("Some words.\n");
+        p.max_width = 10;
+        let geo = p.geometry(Rect::new(0, 0, 12, 10));
+        assert_eq!((geo.content_w, geo.window_w, geo.content_x), (10, 12, 1));
+        let geo = p.geometry(Rect::new(0, 0, 8, 10));
+        assert_eq!(geo.content_w, 8);
     }
 
     #[test]
